@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>간단 핀볼</title>
+
+  <style>
+    /* ===== CSS: 게임 화면 주변 꾸미기 ===== */
+    body {
+      margin: 0;
+      background: #111;
+      color: white;
+      font-family: "Malgun Gothic", sans-serif;
+      text-align: center;
+    }
+    h1 { margin: 16px 0 4px; }
+    p  { margin: 4px 0 12px; color: #aaa; }
+
+    /* canvas: 게임이 그려지는 도화지 */
+    canvas {
+      background: #1b1b3a;
+      border: 3px solid #4a90e2;
+      border-radius: 8px;
+    }
+  </style>
+</head>
+
+<body>
+  <h1>🎱 간단 핀볼</h1>
+  <p>← 왼쪽 방향키: 왼쪽 플리퍼 &nbsp;|&nbsp; → 오른쪽 방향키: 오른쪽 플리퍼 &nbsp;|&nbsp; 스페이스바: 시작</p>
+
+  <!-- canvas: JavaScript로 그림을 그리는 도화지. 크기는 가로 400, 세로 600 -->
+  <canvas id="game" width="400" height="600"></canvas>
+
+  <script>
+    // =====================================================
+    //  ⭐ 여기 숫자들을 바꿔 보세요! 게임이 달라집니다.
+    // =====================================================
+    const GRAVITY    = 0.25;  // 중력: 클수록 공이 빨리 떨어짐
+    const BOUNCE     = 0.8;   // 튕김: 1에 가까울수록 잘 튕김 (1보다 크면 점점 빨라짐!)
+    const BALL_R     = 9;     // 공 반지름
+    const FLIP_SPEED = 0.25;  // 플리퍼가 올라가는 속도
+    const START_LIVES = 3;    // 처음 공 개수
+
+    // 아래는 건드리지 않아도 되는 내부 설정
+    const SUB       = 4;      // 한 프레임을 4번 쪼개서 계산 (공이 벽을 뚫고 지나가는 것 방지)
+    const MAX_SPEED = 16;     // 공의 최대 속도
+
+    // ===== 도화지 준비 =====
+    const canvas = document.getElementById("game");
+    const ctx = canvas.getContext("2d");   // ctx: 그림 그리는 붓
+    const W = canvas.width;                // 400
+    const H = canvas.height;               // 600
+
+    // ===== 게임 상태 =====
+    let state = "ready";   // "ready"(시작 전), "playing"(진행 중), "over"(끝)
+    let score = 0;
+    let lives = START_LIVES;
+
+    // 공: 위치(x, y)와 속도(vx, vy)를 가진 객체
+    const ball = { x: 200, y: 60, vx: 0, vy: 0 };
+
+    // 범퍼: 공이 닿으면 팡! 튕겨내고 점수를 주는 동그라미
+    const bumpers = [
+      { x: 120, y: 200, r: 26, flash: 0 },
+      { x: 280, y: 200, r: 26, flash: 0 },
+      { x: 200, y: 300, r: 26, flash: 0 },
+    ];
+
+    // 가이드 벽: 공이 플리퍼 쪽으로 굴러가도록 안내하는 비스듬한 벽 (선의 시작점→끝점)
+    const guides = [
+      { ax: 0,   ay: 470, bx: 115, by: 540 },   // 왼쪽
+      { ax: 400, ay: 470, bx: 285, by: 540 },   // 오른쪽
+    ];
+
+    // 플리퍼: 공을 쳐 올리는 막대
+    // px, py: 회전축 위치 / len: 길이 / dir: 1이면 왼쪽용, -1이면 오른쪽용
+    // rest: 내려가 있을 때 각도 / up: 올라갔을 때 각도 / angle: 지금 각도
+    const flippers = [
+      { px: 120, py: 540, len: 60, dir:  1, rest: 0.5, up: -0.5, angle: 0.5, prev: 0.5, key: "ArrowLeft"  },
+      { px: 280, py: 540, len: 60, dir: -1, rest: 0.5, up: -0.5, angle: 0.5, prev: 0.5, key: "ArrowRight" },
+    ];
+
+    // ===== 키보드 입력 =====
+    const keys = {};   // 지금 눌려 있는 키를 기록하는 메모장
+    document.addEventListener("keydown", (e) => {
+      keys[e.key] = true;
+      if (e.key.startsWith("Arrow") || e.key === " ") e.preventDefault();  // 화면 스크롤 방지
+      if (e.key === " " && state !== "playing") startGame();
+    });
+    document.addEventListener("keyup", (e) => { keys[e.key] = false; });
+
+    // ===== 게임 시작 / 공 새로 놓기 =====
+    function startGame() {
+      score = 0;
+      lives = START_LIVES;
+      state = "playing";
+      resetBall();
+    }
+
+    function resetBall() {
+      ball.x = 120 + Math.random() * 160;     // 위쪽 아무 곳에서 시작
+      ball.y = 50;
+      ball.vx = (Math.random() - 0.5) * 4;    // 좌우로 살짝 랜덤
+      ball.vy = 0;
+    }
+
+    // ===== 충돌 계산 도우미 =====
+    // 점(공 중심)에서 선분(막대)까지 가장 가까운 지점을 찾는다
+    function closestOnSegment(px, py, ax, ay, bx, by) {
+      const abx = bx - ax, aby = by - ay;
+      let t = ((px - ax) * abx + (py - ay) * aby) / (abx * abx + aby * aby);
+      t = Math.max(0, Math.min(1, t));        // 0~1 사이로 제한 (선분 밖으로 나가지 않게)
+      return { x: ax + abx * t, y: ay + aby * t, t: t };
+    }
+
+    // 공이 선분(막대)에 닿았는지 확인하고, 닿았으면 튕겨낸다
+    // half: 막대 두께의 절반 / getSurf: 막대 표면이 움직이는 속도 (움직이는 플리퍼용)
+    function hitSegment(ax, ay, bx, by, half, getSurf) {
+      const c = closestOnSegment(ball.x, ball.y, ax, ay, bx, by);
+      const dx = ball.x - c.x, dy = ball.y - c.y;
+      const d = Math.hypot(dx, dy);           // 공과 막대 사이 거리
+      const minDist = BALL_R + half;
+      if (d >= minDist || d === 0) return false;   // 안 닿았으면 끝
+
+      const nx = dx / d, ny = dy / d;         // 튕겨 나갈 방향
+      ball.x = c.x + nx * minDist;            // 겹친 만큼 밖으로 밀어내기
+      ball.y = c.y + ny * minDist;
+
+      const s = getSurf ? getSurf(c.t) : { x: 0, y: 0 };
+      const rvx = ball.vx - s.x, rvy = ball.vy - s.y;   // 막대 기준으로 본 공의 속도
+      const vn = rvx * nx + rvy * ny;
+      if (vn < 0) {                           // 막대 쪽으로 다가오는 중이면 튕김
+        ball.vx -= (1 + BOUNCE) * vn * nx;
+        ball.vy -= (1 + BOUNCE) * vn * ny;
+      }
+      return true;
+    }
+
+    // 플리퍼 위의 한 점 위치 (t: 0이면 회전축, 1이면 끝)
+    function flipperPoint(f, angle, t) {
+      return {
+        x: f.px + f.dir * f.len * t * Math.cos(angle),
+        y: f.py + f.len * t * Math.sin(angle),
+      };
+    }
+
+    // ===== 게임 한 단계 계산 (작게 쪼갠 1/4 프레임) =====
+    function step() {
+      // 1) 플리퍼 움직이기: 키를 누르면 위로, 떼면 아래로
+      for (const f of flippers) {
+        f.prev = f.angle;
+        const target = keys[f.key] ? f.up : f.rest;
+        const move = FLIP_SPEED / SUB;
+        if (f.angle < target) f.angle = Math.min(target, f.angle + move);
+        if (f.angle > target) f.angle = Math.max(target, f.angle - move);
+      }
+
+      // 2) 공 움직이기: 중력으로 속도가 늘고, 속도만큼 위치가 바뀜
+      ball.vy += GRAVITY / SUB;
+      const speed = Math.hypot(ball.vx, ball.vy);
+      if (speed > MAX_SPEED) {                // 너무 빠르면 제한
+        ball.vx = ball.vx / speed * MAX_SPEED;
+        ball.vy = ball.vy / speed * MAX_SPEED;
+      }
+      ball.x += ball.vx / SUB;
+      ball.y += ball.vy / SUB;
+
+      // 3) 벽에 튕기기 (왼쪽, 오른쪽, 위쪽)
+      if (ball.x < BALL_R)     { ball.x = BALL_R;     ball.vx = -ball.vx * BOUNCE; }
+      if (ball.x > W - BALL_R) { ball.x = W - BALL_R; ball.vx = -ball.vx * BOUNCE; }
+      if (ball.y < BALL_R)     { ball.y = BALL_R;     ball.vy = -ball.vy * BOUNCE; }
+
+      // 4) 가이드 벽에 튕기기
+      for (const g of guides) hitSegment(g.ax, g.ay, g.bx, g.by, 3, null);
+
+      // 5) 플리퍼에 튕기기 (플리퍼가 움직이는 속도만큼 공이 더 세게 튕김)
+      for (const f of flippers) {
+        const tip = flipperPoint(f, f.angle, 1);
+        hitSegment(f.px, f.py, tip.x, tip.y, 6, (t) => {
+          const now  = flipperPoint(f, f.angle, t);
+          const past = flipperPoint(f, f.prev, t);
+          return { x: (now.x - past.x) * SUB, y: (now.y - past.y) * SUB };
+        });
+      }
+
+      // 6) 범퍼에 튕기기
+      for (const b of bumpers) {
+        const dx = ball.x - b.x, dy = ball.y - b.y;
+        const d = Math.hypot(dx, dy);
+        if (d < b.r + BALL_R) {
+          const nx = dx / d, ny = dy / d;
+          ball.x = b.x + nx * (b.r + BALL_R);
+          ball.y = b.y + ny * (b.r + BALL_R);
+          const vn = ball.vx * nx + ball.vy * ny;
+          if (vn < 0) {
+            ball.vx -= 2 * vn * nx;           // 반사
+            ball.vy -= 2 * vn * ny;
+          }
+          ball.vx += nx * 3;                  // 범퍼는 추가로 팡! 밀어냄
+          ball.vy += ny * 3;
+          score += 100;
+          b.flash = 8;                        // 8프레임 동안 반짝임
+        }
+      }
+
+      // 7) 아래로 떨어졌는지 확인
+      if (ball.y > H + BALL_R) {
+        lives--;
+        if (lives > 0) resetBall();
+        else state = "over";
+      }
+    }
+
+    // ===== 화면 그리기 =====
+    function draw() {
+      ctx.clearRect(0, 0, W, H);              // 이전 화면 지우기
+
+      // 가이드 벽
+      ctx.strokeStyle = "#4a90e2";
+      ctx.lineWidth = 6;
+      ctx.lineCap = "round";
+      for (const g of guides) {
+        ctx.beginPath();
+        ctx.moveTo(g.ax, g.ay);
+        ctx.lineTo(g.bx, g.by);
+        ctx.stroke();
+      }
+
+      // 범퍼
+      for (const b of bumpers) {
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);    // 원 그리기
+        ctx.fillStyle = b.flash > 0 ? "#ffe066" : "#e94560";
+        ctx.fill();
+        ctx.strokeStyle = "white";
+        ctx.lineWidth = 3;
+        ctx.stroke();
+        if (b.flash > 0) b.flash--;
+      }
+
+      // 플리퍼
+      ctx.strokeStyle = "#f5a623";
+      ctx.lineWidth = 12;
+      for (const f of flippers) {
+        const tip = flipperPoint(f, f.angle, 1);
+        ctx.beginPath();
+        ctx.moveTo(f.px, f.py);
+        ctx.lineTo(tip.x, tip.y);
+        ctx.stroke();
+      }
+
+      // 공
+      if (state === "playing") {
+        ctx.beginPath();
+        ctx.arc(ball.x, ball.y, BALL_R, 0, Math.PI * 2);
+        ctx.fillStyle = "#dfe6e9";
+        ctx.fill();
+      }
+
+      // 점수와 남은 공
+      ctx.fillStyle = "white";
+      ctx.font = "18px Malgun Gothic";
+      ctx.textAlign = "left";
+      ctx.fillText("점수: " + score, 12, 28);
+      ctx.textAlign = "right";
+      ctx.fillText("공: " + "●".repeat(Math.max(lives, 0)), W - 12, 28);
+
+      // 안내 문구
+      ctx.textAlign = "center";
+      ctx.font = "bold 24px Malgun Gothic";
+      if (state === "ready") {
+        ctx.fillText("스페이스바를 눌러 시작!", W / 2, 400);
+      }
+      if (state === "over") {
+        ctx.fillText("게임 끝! 점수: " + score, W / 2, 380);
+        ctx.font = "18px Malgun Gothic";
+        ctx.fillText("스페이스바로 다시 시작", W / 2, 415);
+      }
+    }
+
+    // ===== 게임 루프: 1초에 약 60번 반복 =====
+    function loop() {
+      if (state === "playing") {
+        for (let i = 0; i < SUB; i++) step();   // 계산을 4번에 나눠서 진행
+      }
+      draw();
+      requestAnimationFrame(loop);              // 다음 프레임에 loop를 다시 실행
+    }
+    loop();
+  </script>
+</body>
+</html>
